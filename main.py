@@ -1,36 +1,62 @@
+import logging
+from html import escape
+
+import pymongo
+import pymorphy3
 import requests
 from aiogram import Bot, Dispatcher, executor, types
 from aiogram.dispatcher.filters import Text
-
-import pymongo
-from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
-from datetime import datetime
-
-import pymorphy2
+from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+)
+from aiogram.utils.exceptions import ValidationError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
-WEATHER_TOKEN = '<WEATHER-TOKEN>'
-API_TOKEN = '<BOT-TOKEN>'
+from settings import Settings
 
-client = pymongo.MongoClient('MONGO-CONNECT')
-db = client.test
-coll = db.users
+bot: Bot
+coll: pymongo.collection.Collection
+scheduler: AsyncIOScheduler
+morph: pymorphy3.MorphAnalyzer
+settings: Settings
 
-bot = Bot(bot_token)
-dp = Dispatcher(bot)
 
-morph = pymorphy2.MorphAnalyzer()
+def fetch_weather(city: str, days: int | None = None) -> dict:
+    endpoint = "forecast" if days is not None else "current"
+    params = {"key": settings.weather_api_key, "q": city, "lang": "ru"}
+    if days is not None:
+        params["days"] = days
+    try:
+        response = requests.get(
+            f"https://api.weatherapi.com/v1/{endpoint}.json",
+            params=params, timeout=(3, 8), allow_redirects=False,
+        )
+        data = response.json()
+        if isinstance(data, dict):
+            if data.get("error", {}).get("code") == 1006:
+                raise LookupError("City not found")
+            expected = "forecast" if days is not None else "current"
+            if response.status_code == 200 and expected in data and "location" in data:
+                return data
+    except (requests.RequestException, ValueError, AttributeError):
+        pass
+    # Never propagate a request exception containing the URL and API key.
+    raise RuntimeError("Weather service unavailable")
 
-notifications = False
-current = False
 
-ct = ''
-weather = ''
-emoji = ''
-dir = ''
-save_city = ''
-value = ''
-declination = ''
+async def weather_for(user_id, city, days=None):
+    try:
+        return fetch_weather(city, days)
+    except LookupError:
+        text = "✖️ Город не найден. Повторите попытку."
+    except RuntimeError:
+        text = "Сервис погоды временно недоступен. Попробуйте позже."
+    await bot.send_message(user_id, text)
+    return None
+
 
 kb = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
 kb.add(KeyboardButton('Текущая погода'))
@@ -54,43 +80,41 @@ ikb1 = InlineKeyboardMarkup(row_width=1)
 
 ikb1.add(InlineKeyboardButton(text='DonationAlerts', url="https://www.donationalerts.com/r/triler2"))
 
-scheduler = AsyncIOScheduler()
-scheduler.start()
 
 async def on_startup(dispatcher):
-    for value in coll.find():
-        break
-
-bot = Bot(token=API_TOKEN)
-dp = Dispatcher(bot)
+    scheduler.start()
 
 
-@dp.message_handler(commands=['start'])
-async def start_command(msg: types.message):
-    global value
-    global notifications
-    value = ''
-    for value in coll.find({"chat_id": msg.from_user.id}):
-        notifications = value['city']
+async def on_shutdown(dispatcher):
+    if scheduler.running:
+        scheduler.shutdown(wait=False)
+
+
+async def start_command(msg: types.Message):
+    user_id = msg.from_user.id
+    coll.update_one(
+        {"chat_id": user_id},
+        {"$setOnInsert": {"city": "", "ct": False, "schedule": "", "number": 0, "forecast": False}},
+        upsert=True,
+    )
+    user = coll.find_one({"chat_id": user_id})
+    subscribed = user["city"] not in ("", "process")
+    await bot.send_message(
+        user_id,
+        f"✌️ Привет <b>{escape(msg.from_user.first_name)}</b>, я 🤖 <b>Погодный Бот</b>! "
+        "Я могу узнать погоду в любом городе. Просто выберите нужную опцию.",
+        reply_markup=kb1 if subscribed else kb, parse_mode="HTML",
+    )
     await bot.send_sticker(msg.from_user.id, "CAACAgIAAxkBAAM9YXfH5sCS-41cwfqE5wF6I25R3U4AAqkRAALI5XFJY-8zAfzb5vghBA")
-    if (value == ''):
-        coll.insert_one({"chat_id": msg.from_user.id, "city": save_city, "ct": False, "schedule": "", "number": 0, "forecast": False})
-    if (notifications == ""):
-        await bot.send_message(msg.from_user.id, text=f"<b>✌️ Привет {msg.from_user.first_name}</b>, я 🤖 <b>Погодный Бот</b>!\nЯ могу узнать погоду в любом городе. Просто выберите нужную опцию.", reply_markup=kb, parse_mode='HTML')
-    else:
-        await bot.send_message(msg.from_user.id, text=f"✌️ Привет <b>{msg.from_user.first_name}</b>, я 🤖 <b>Погодный Бот</b>! Я могу узнать погоду в любом городе. Просто выберите нужную опцию.", reply_markup=kb1, parse_mode='HTML')
 
-@dp.message_handler(Text(equals="Текущая погода"))
-async def current_weather(message: types.message):
+async def current_weather(message: types.Message):
     await bot.send_message(chat_id=message.from_user.id, text="<i>Введите название города, в котором хотите узнать погоду:</i>", parse_mode='html')
     coll.update_one({"chat_id": message.from_user.id}, {"$set": {"ct": True}})
 
-@dp.message_handler(Text(equals="Прогноз погоды"))
-async def schedule_weather(message: types.message):
+async def choose_days(message: types.CallbackQuery):
     await bot.send_message(chat_id=message.from_user.id, text="<i>Выберите количество дней прогноза:</i>", reply_markup=ikb, parse_mode='html')
 
-@dp.message_handler(Text(equals="🔔 Включить уведомление"))
-async def schedule_weather(message: types.message):
+async def subscribe(message: types.Message):
   for ct in coll.find({"chat_id": message.from_user.id}):
     if (ct['city'] == ""):
         await bot.send_message(chat_id=message.from_user.id, text="<i>Введите название города, уведомления о котором хотите получать:</i>", parse_mode='html')
@@ -98,55 +122,54 @@ async def schedule_weather(message: types.message):
     elif (ct['city'] == "process"):
         await bot.send_message(chat_id=message.from_user.id, text="<i>Введите название города, уведомления о котором хотите получать:</i>", parse_mode='html')
     else:
-        await bot.send_message(chat_id=message.from_user.id, text=f"<i>Уведомление уже включено.</i>", reply_markup=kb1)
+        await bot.send_message(chat_id=message.from_user.id, text="<i>Уведомление уже включено.</i>", reply_markup=kb1)
 
-@dp.message_handler(Text(equals="🔕 Выключить уведомление"))
-async def schedule_weather(message: types.message):
-  for ct in coll.find({"chat_id": message.from_user.id}):
-    notifications = ct['city']
+async def unsubscribe(message: types.Message):
+  ct = coll.find_one({"chat_id": message.from_user.id}) or {}
+  notifications = ct.get("city", "")
   if (notifications != "" and notifications != "process"):
     scheduler.remove_job(f"{ct['schedule']}")
     coll.update_one({"chat_id": message.from_user.id}, {"$set": {"city": ""}})
     coll.update_one({"chat_id": message.from_user.id}, {"$set": {"schedule": ""}})
-    await bot.send_message(chat_id=message.from_user.id, text=f"<i>Уведомление о погоде отключено.</i>", reply_markup=kb, parse_mode='html')
+    await bot.send_message(chat_id=message.from_user.id, text="<i>Уведомление о погоде отключено.</i>", reply_markup=kb, parse_mode='html')
   else:
-    await bot.send_message(chat_id=message.from_user.id, text=f"<i>Включите уведомление.</i>", reply_markup=kb, parse_mode='html')
+    await bot.send_message(chat_id=message.from_user.id, text="<i>Включите уведомление.</i>", reply_markup=kb, parse_mode='html')
 
-@dp.message_handler(Text(equals="💵 Поддержать автора"))
-async def buy(message: types.message):
+async def buy(message: types.Message):
     await bot.send_message(message.chat.id, '<i>📈 Каждый донат мотивирует развивать проект</i>', reply_markup=ikb1, parse_mode='html')
     
-@dp.callback_query_handler(text='1')
-async def callback(message: types.Message):
+async def one_day(message: types.CallbackQuery):
     await bot.delete_message(message.from_user.id, message.message.message_id)
     coll.update_one({"chat_id": message.from_user.id}, {"$set": {"number": 1}})
     await bot.send_message(chat_id=message.from_user.id, text="<i>Введите название города, о котором хотите узнать прогноз погоды:</i>", parse_mode='html')
     coll.update_one({"chat_id": message.from_user.id}, {"$set": {"forecast": True}})
 
-@dp.callback_query_handler(text='2')
-async def callback(message: types.Message):
+async def two_days(message: types.CallbackQuery):
     await bot.delete_message(message.from_user.id, message.message.message_id)
     coll.update_one({"chat_id": message.from_user.id}, {"$set": {"number": 2}})
     await bot.send_message(chat_id=message.from_user.id, text="<i>Введите название города, о котором хотите узнать прогноз погоды:</i>", parse_mode='html')
     coll.update_one({"chat_id": message.from_user.id}, {"$set": {"forecast": True}})
 
-@dp.callback_query_handler(text='3')
-async def callback(message: types.Message):
+async def three_days(message: types.CallbackQuery):
     await bot.delete_message(message.from_user.id, message.message.message_id)
     coll.update_one({"chat_id": message.from_user.id}, {"$set": {"number": 3}})
     await bot.send_message(chat_id=message.from_user.id, text="<i>Введите название города, о котором хотите узнать прогноз погоды:</i>", parse_mode='html')
     coll.update_one({"chat_id": message.from_user.id}, {"$set": {"forecast": True}})
 
-@dp.message_handler()
-async def e(message: types.message):
-    global notifications
-    global ct
-    global current
+async def handle_text(message: types.Message):
+    user_id = message.from_user.id
+    ct = coll.find_one({"chat_id": user_id})
+    if not ct:
+        return await start_command(message)
+    current = ct["ct"]
+    notifications = ct["city"]
+
     async def save_weather():
-        request = requests.get(f"http://api.weatherapi.com/v1/current.json?key={weather_token}&q={save_city}&lang=ru")
-        weather = request.json()
-        global emoji
-        global dir
+        try:
+            weather = fetch_weather(save_city)
+        except (LookupError, RuntimeError):
+            logging.getLogger(__name__).warning("Scheduled weather request failed")
+            return
         if (weather['current']['condition']['text'] == 'Ясно'):
             emoji = '🌕'
         elif (weather['current']['condition']['text'] == 'Солнечно'):
@@ -184,22 +207,17 @@ async def e(message: types.message):
         word = morph.parse(weather['location']['name'])[0]
         loct = word.inflect({'loct'})
         await bot.send_message(chat_id=message.from_user.id, text=
-      f"Погода в <b><i>{loct.word.title()}</i></b>.\n{emoji} {weather['current']['condition']['text']}:\n"
+      f"Погода в <b><i>{escape(loct.word.title() if loct else weather['location']['name'])}</i></b>.\n{emoji} {weather['current']['condition']['text']}:\n"
       f"🌡 Температура {round(weather['current']['temp_c'])}°C,\n"
       f"💨 Скорость ветра {round(weather['current']['wind_kph'] * 1000 / 3600)} м/c,\n"
       f"💧 Влажность {weather['current']['humidity']}%.\n"
       f"🧭 Направление ветра {dir}", parse_mode="HTML")
-    for ct in coll.find({"chat_id": message.from_user.id}):
-        current = ct['ct']
-        notifications = ct['city']
     if (current):
         try:
             city = message.text
-            request = requests.get(f"http://api.weatherapi.com/v1/current.json?key={weather_token}&q={city}&lang=ru")
-            weather = request.json()
-            global emoji
-            global dir
-            global morph
+            weather = await weather_for(user_id, city)
+            if weather is None:
+                return
             if (weather['current']['condition']['text'] == 'Ясно'):
                 emoji = '🌕'
             elif (weather['current']['condition']['text'] == 'Солнечно'):
@@ -239,55 +257,49 @@ async def e(message: types.message):
             loct = word.inflect({'loct'})
             if (notifications == "process" or notifications == ""):
                 await bot.send_message(chat_id=message.from_user.id, text=
-          f"Погода в <b><i>{loct.word.title()}</i></b>.\n{emoji} {weather['current']['condition']['text']}:\n"
+          f"Погода в <b><i>{escape(loct.word.title() if loct else weather['location']['name'])}</i></b>.\n{emoji} {weather['current']['condition']['text']}:\n"
           f"🌡 Температура {round(weather['current']['temp_c'])}°C,\n"
           f"💨 Скорость ветра {round(weather['current']['wind_kph'] * 1000 / 3600)} м/c,\n"
           f"💧 Влажность {weather['current']['humidity']}%.\n"
           f"🧭 Направление ветра {dir}", reply_markup=kb, parse_mode="HTML")
             else:
                 await bot.send_message(chat_id=message.from_user.id, text=
-          f"Погода в <b><i>{loct.word.title()}</i></b>.\n{emoji} {weather['current']['condition']['text']}:\n"
+          f"Погода в <b><i>{escape(loct.word.title() if loct else weather['location']['name'])}</i></b>.\n{emoji} {weather['current']['condition']['text']}:\n"
           f"🌡 Температура {round(weather['current']['temp_c'])}°C,\n"
           f"💨 Скорость ветра {round(weather['current']['wind_kph'] * 1000 / 3600)} м/c,\n"
           f"💧 Влажность {weather['current']['humidity']}%.\n"
           f"🧭 Направление ветра {dir}", reply_markup=kb1, parse_mode="HTML")
-            ct = ''
-            current = False
             coll.update_one({"chat_id": message.from_user.id}, {"$set": {"ct": False}})
         except KeyError:
             await bot.send_message(chat_id=message.from_user.id, text="<i>✖️ Город не найден. Повторите попытку.</i>", parse_mode="HTML")
     elif (notifications == "process"):
         save_city = message.text
-        request = requests.get(f"http://api.weatherapi.com/v1/current.json?key={weather_token}&q={save_city}&lang=ru")
-        weather = request.json()
-        try:
-            if (weather['error']['code'] == 1006):
-                await bot.send_message(chat_id=message.from_user.id, text="<i>✖️ Город не найден. Повторите попытку.</i>", parse_mode="HTML")
-        except KeyError:
-            for i in range(100):
+        weather = await weather_for(user_id, save_city)
+        if weather is None:
+            return
+        for i in range(100):
+            schedule = f'weather{i}'
+            for ct in coll.find({"schedule": schedule}):
                 schedule = f'weather{i}'
-                for ct in coll.find({"schedule": schedule}):
-                    schedule = f'weather{i}'
-                if (ct['schedule'] != schedule):
-                    scheduler.add_job(save_weather, 'cron', hour=5, start_date=datetime.now(), id=f"{schedule}")
-                    notifications = False
-                    await bot.send_message(chat_id=message.from_user.id, text="✅ Уведомление о погоде включено.\n🕗 Время уведомления 8:00 по МСК.", reply_markup=kb1)
-                    coll.update_one({"chat_id": message.from_user.id}, {"$set": {"city": save_city}})
-                    coll.update_one({"chat_id": message.from_user.id}, {"$set": {"schedule": schedule}})
-                    break
+            if (ct['schedule'] != schedule):
+                scheduler.add_job(save_weather, 'cron', hour=5, id=f"{schedule}")
+                await bot.send_message(chat_id=message.from_user.id, text="✅ Уведомление о погоде включено.\n🕗 Время уведомления 8:00 по МСК.", reply_markup=kb1)
+                coll.update_one({"chat_id": message.from_user.id}, {"$set": {"city": save_city}})
+                coll.update_one({"chat_id": message.from_user.id}, {"$set": {"schedule": schedule}})
+                break
     elif (ct['forecast']):
         try:
             city = message.text
-            request = requests.get(f"http://api.weatherapi.com/v1/forecast.json?key={weather_token}&q={city}&days={ct['number']}&lang=ru")
-            weather = request.json()
+            weather = await weather_for(user_id, city, ct["number"])
+            if weather is None:
+                return
             word = morph.parse(weather['location']['name'])[0]
             loct = word.inflect({'loct'})
-            global declination
             if (ct['number'] == 1):
                 declination = 'день'
             else:
                 declination = 'дня'
-            await bot.send_message(chat_id=message.from_user.id, text=f"Погода в <b><i>{loct.word.title()}</i></b> на <b><i>{ct['number']} {declination}</i></b>:", parse_mode="HTML")
+            await bot.send_message(chat_id=message.from_user.id, text=f"Погода в <b><i>{escape(loct.word.title() if loct else weather['location']['name'])}</i></b> на <b><i>{ct['number']} {declination}</i></b>:", parse_mode="HTML")
             for i in weather['forecast']['forecastday']:
                 if (i['day']['condition']['text'] == 'Ясно'):
                     emoji = '🌕'
@@ -313,8 +325,6 @@ async def e(message: types.message):
                     f"🌡 Средняя температура {round(i['day']['avgtemp_c'])}°C,\n"
                     f"💨 Максимальная скорость ветра {round(i['day']['maxwind_kph'] * 1000 / 3600)} м/c,\n"
                     f"💧 Средняя влажность {round(i['day']['avghumidity'])}%.", parse_mode="HTML")
-            ct = ''
-            current = False
             coll.update_one({"chat_id": message.from_user.id}, {"$set": {"forecast": False}})
         except KeyError:
             await bot.send_message(chat_id=message.from_user.id, text="<i>✖️ Город не найден. Повторите попытку.</i>", parse_mode="HTML")
@@ -324,5 +334,46 @@ async def e(message: types.message):
         else:
             await bot.send_message(chat_id=message.from_user.id, text="<i>Выберите нужную функцию.</i>", reply_markup=kb1, parse_mode="HTML")
 
-if __name__ == '__main__':
-    executor.start_polling(dp, on_startup=on_startup)
+
+def build_dispatcher(config, client):
+    global settings, bot, coll, scheduler, morph
+    settings = config
+    try:
+        bot = Bot(token=config.telegram_bot_token)
+    except ValidationError:
+        raise SystemExit("Invalid TELEGRAM_BOT_TOKEN") from None
+    dp = Dispatcher(bot)
+    coll = client.test.users
+    scheduler = AsyncIOScheduler(timezone="UTC")
+    morph = pymorphy3.MorphAnalyzer()
+    dp.register_message_handler(start_command, commands=["start"])
+    dp.register_message_handler(current_weather, Text(equals="Текущая погода"))
+    dp.register_message_handler(choose_days, Text(equals="Прогноз погоды"))
+    dp.register_message_handler(subscribe, Text(equals="🔔 Включить уведомление"))
+    dp.register_message_handler(unsubscribe, Text(equals="🔕 Выключить уведомление"))
+    dp.register_message_handler(buy, Text(equals="💵 Поддержать автора"))
+    dp.register_callback_query_handler(one_day, text='1')
+    dp.register_callback_query_handler(two_days, text='2')
+    dp.register_callback_query_handler(three_days, text='3')
+    dp.register_message_handler(handle_text)
+    return dp
+
+
+def main():
+    try:
+        config = Settings.load()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    try:
+        client = pymongo.MongoClient(config.mongodb_uri, serverSelectionTimeoutMS=5000)
+    except (ValueError, pymongo.errors.PyMongoError):
+        raise SystemExit("Invalid MONGODB_URI") from None
+    try:
+        dp = build_dispatcher(config, client)
+        executor.start_polling(dp, on_startup=on_startup, on_shutdown=on_shutdown)
+    finally:
+        client.close()
+
+
+if __name__ == "__main__":
+    main()

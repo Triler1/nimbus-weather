@@ -1,5 +1,6 @@
 aiogram==2.23.1
-apscheduler
-requests
-pymorphy2
-pymongo
+apscheduler==3.11.3
+requests==2.34.2
+pymorphy3==2.0.6
+pymongo==4.20.3
+python-dotenv==1.2.4
