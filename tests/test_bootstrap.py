@@ -6,10 +6,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
-import requests
 
 import main
 from settings import Settings
+from weather import CurrentReport
 
 
 def test_import_is_idle():
@@ -64,6 +64,7 @@ def test_polling_and_cleanup(config):
             await on_shutdown(dp)
             await asyncio.sleep(0)
             assert not main.scheduler.running
+            assert main.weather._client.is_closed
 
         asyncio.run(lifecycle())
 
@@ -83,7 +84,6 @@ def test_start_and_current_weather(config, monkeypatch):
     bot = AsyncMock()
     monkeypatch.setattr(main, "bot", bot, raising=False)
     monkeypatch.setattr(main, "coll", db, raising=False)
-    monkeypatch.setattr(main, "morph", main.pymorphy3.MorphAnalyzer(), raising=False)
     msg = SimpleNamespace(
         from_user=SimpleNamespace(id=42, first_name="A&B"), text="Москва"
     )
@@ -99,53 +99,24 @@ def test_start_and_current_weather(config, monkeypatch):
             "humidity": 60,
             "wind_kph": 5,
             "wind_dir": "SW",
-            "condition": {"text": "Ясно"},
+            "is_day": 1,
+            "condition": {"text": "Ясно", "code": 1000},
         },
     }
-    with patch.object(
-        main.requests, "get", return_value=Mock(status_code=200, json=lambda: data)
-    ):
-        asyncio.run(main.handle_text(msg))
-    assert "12°C" in bot.send_message.call_args.kwargs["text"]
-
-
-def test_forecast_params(config):
-    data = {"location": {}, "forecast": {}}
-    with patch.object(
-        main.requests, "get", return_value=Mock(status_code=200, json=lambda: data)
-    ) as get:
-        assert main.fetch_weather("A & B", 3) == data
-        get.assert_called_once_with(
-            "https://api.weatherapi.com/v1/forecast.json",
-            params={"key": "dummy-key", "q": "A & B", "days": 3, "lang": "ru"},
-            timeout=(3, 8),
-            allow_redirects=False,
-        )
-
-
-@pytest.mark.parametrize(
-    "response,error",
-    [
-        (Mock(status_code=400, json=lambda: {"error": {"code": 1006}}), LookupError),
-        (Mock(status_code=403, json=lambda: {"error": {"code": 2007}}), RuntimeError),
-        (Mock(status_code=500, json=Mock(side_effect=ValueError())), RuntimeError),
-        (requests.Timeout("dummy-key"), RuntimeError),
-    ],
-)
-def test_error_does_not_expose_key(config, response, error):
-    with (
-        patch.object(main.requests, "get", side_effect=[response]),
-        pytest.raises(error) as caught,
-    ):
-        main.fetch_weather("Москва")
-    assert "dummy-key" not in str(caught.value)
-    assert caught.value.__context__ is None
+    service = AsyncMock()
+    service.current.return_value = CurrentReport.model_validate(data)
+    monkeypatch.setattr(main, "weather", service, raising=False)
+    asyncio.run(main.handle_text(msg))
+    service.current.assert_awaited_once_with("Москва")
+    assert "12°C" in bot.send_message.call_args.args[1]
 
 
 def test_invalid_token_closes_client():
     config = Settings("invalid", "dummy", "mongodb://localhost")
-    with patch.object(Settings, "load", return_value=config), patch.object(
-        main.pymongo, "MongoClient"
-    ) as mongo, pytest.raises(SystemExit, match="^Invalid TELEGRAM_BOT_TOKEN$"):
+    with (
+        patch.object(Settings, "load", return_value=config),
+        patch.object(main.pymongo, "MongoClient") as mongo,
+        pytest.raises(SystemExit, match="^Invalid TELEGRAM_BOT_TOKEN$"),
+    ):
         main.main()
     mongo.return_value.close.assert_called_once()

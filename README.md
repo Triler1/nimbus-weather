@@ -58,7 +58,7 @@ The planned Mini App will let you explore a forecast without leaving Telegram. C
 
 ## Architecture
 
-**Current implementation** · The [Python bot](https://github.com/Triler1/nimbus-weather/blob/main/main.py) uses aiogram 2, WeatherAPI, APScheduler, and MongoDB. See [requirements.txt](https://github.com/Triler1/nimbus-weather/blob/main/requirements.txt) for the current dependencies.
+**Current implementation** · The [Python bot](https://github.com/Triler1/nimbus-weather/blob/main/main.py) uses aiogram 2, HTTPX, Pydantic, WeatherAPI, APScheduler, and MongoDB. See [requirements.txt](https://github.com/Triler1/nimbus-weather/blob/main/requirements.txt) for the current dependencies.
 
 **Target architecture** · Both interfaces will share the same forecast and subscription logic. The backend will handle weather provider credentials and validate Telegram Mini App sign-in data.
 
@@ -86,8 +86,9 @@ flowchart TD
 
 ## Roadmap
 
-- [ ] Cover city lookups, weather service failures, and daily updates with automated tests.
-- [ ] Move to aiogram 3 and replace blocking HTTP calls with HTTPX.
+- [x] Test city lookups, provider errors, and daily message formatting offline.
+- [x] Replace blocking weather requests with HTTPX and validate provider responses.
+- [ ] Move the bot to aiogram 3.
 - [ ] Migrate saved preferences and subscriptions to PostgreSQL.
 - [ ] Expose the shared forecast service through FastAPI.
 - [ ] Launch the Mini App with hourly forecasts and saved cities.
