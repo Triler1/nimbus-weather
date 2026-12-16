@@ -189,7 +189,7 @@ def chat(monkeypatch):
     db = Mock()
     bot = AsyncMock()
     monkeypatch.setattr(main, "bot", bot, raising=False)
-    monkeypatch.setattr(main, "coll", db, raising=False)
+    monkeypatch.setattr(main, "store", main.UserStore(db), raising=False)
     monkeypatch.setattr(main, "scheduler", Mock(), raising=False)
     return db, bot
 
@@ -238,18 +238,11 @@ def test_subscription_and_daily_delivery(chat, monkeypatch):
     svc = AsyncMock()
     svc.current.return_value = CurrentReport.model_validate(current())
     monkeypatch.setattr(main, "weather", svc, raising=False)
-    db.find_one.side_effect = [{"ct": False, "city": "process"}, None]
+    db.find_one.return_value = {"ct": False, "city": "process", "chat_id": 5}
     asyncio.run(main.handle_text(message(5)))
-    job = main.scheduler.add_job.call_args
-    assert job.kwargs["args"] == (5, "A & B")
-    asyncio.run(job.args[0](*job.kwargs["args"]))
-    assert bot.send_message.call_args.args == (
-        5,
-        current_text(svc.current.return_value),
-    )
-    svc.current.side_effect = WeatherError
-    asyncio.run(main.send_daily_weather(5, "A & B"))
-    assert bot.send_message.await_count == 2
+    assert "включено" in bot.send_message.call_args.args[1]
+    assert db.update_one.call_args.args[1]["$set"]["city"] == "A & B"
+    main.scheduler.add_job.assert_not_called()
 
 
 def test_unknown_city_keeps_subscription_pending(chat, monkeypatch):
@@ -262,19 +255,6 @@ def test_unknown_city_keeps_subscription_pending(chat, monkeypatch):
     db.update_one.assert_not_called()
     main.scheduler.add_job.assert_not_called()
     assert "Город не найден" in bot.send_message.call_args.args[1]
-
-
-def test_scheduler_failure_restores_pending_state(chat, monkeypatch):
-    db, bot = chat
-    monkeypatch.setattr(main, "weather", AsyncMock(), raising=False)
-    main.scheduler.add_job.side_effect = RuntimeError()
-    db.find_one.side_effect = [{"ct": False, "city": "process"}, None]
-    asyncio.run(main.handle_text(message(8)))
-    assert db.update_one.call_args.args == (
-        {"chat_id": 8, "schedule": "weather0", "city": "A & B"},
-        {"$set": {"city": "process", "schedule": ""}},
-    )
-    assert "Не удалось" in bot.send_message.call_args.args[1]
 
 
 def test_forecast_handler(chat, monkeypatch):

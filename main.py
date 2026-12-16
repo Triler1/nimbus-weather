@@ -11,15 +11,15 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
 )
 from aiogram.utils.exceptions import ValidationError
-from apscheduler.jobstores.base import ConflictingIdError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from settings import Settings
+from subscriptions import PENDING, DailyDigest, UserStore
 from weather import QuotaExceeded, UnknownCity, WeatherError, WeatherService
 from weather_text import current_text, forecast_text
 
 bot: Bot
-coll: pymongo.collection.Collection
+store: UserStore
 scheduler: AsyncIOScheduler
 settings: Settings
 weather: WeatherService
@@ -56,7 +56,9 @@ async def on_startup(dispatcher):
     # HTTPX logs complete URLs, including the WeatherAPI key, at INFO.
     for name in ("httpx", "httpcore"):
         logging.getLogger(name).setLevel(logging.WARNING)
+    await store.prepare()
     weather = WeatherService(settings.weather_api_key)
+    DailyDigest(store, weather, bot).install(scheduler)
     scheduler.start()
 
 
@@ -71,21 +73,20 @@ async def on_shutdown(dispatcher):
 
 async def start_command(msg: types.Message):
     user_id = msg.from_user.id
-    coll.update_one(
+    await store.update(
         {"chat_id": user_id},
         {
             "$setOnInsert": {
                 "city": "",
                 "ct": False,
-                "schedule": "",
                 "number": 0,
                 "forecast": False,
             }
         },
         upsert=True,
     )
-    user = coll.find_one({"chat_id": user_id})
-    subscribed = user["city"] not in ("", "process")
+    user = await store.get(user_id)
+    subscribed = bool(user["city"])
     await bot.send_message(
         user_id,
         f"✌️ Привет <b>{escape(msg.from_user.first_name)}</b>, я 🤖 <b>Погодный Бот</b>! "
@@ -105,7 +106,7 @@ async def current_weather(message: types.Message):
         text="<i>Введите название города, в котором хотите узнать погоду:</i>",
         parse_mode="html",
     )
-    coll.update_one({"chat_id": message.from_user.id}, {"$set": {"ct": True}})
+    await store.update({"chat_id": message.from_user.id}, {"$set": {"ct": True}})
 
 
 async def choose_days(message: types.Message):
@@ -118,50 +119,20 @@ async def choose_days(message: types.Message):
 
 
 async def subscribe(message: types.Message):
-    for ct in coll.find({"chat_id": message.from_user.id}):
-        if ct["city"] == "":
-            await bot.send_message(
-                chat_id=message.from_user.id,
-                text="<i>Введите название города, уведомления о котором хотите получать:</i>",
-                parse_mode="html",
-            )
-            coll.update_one(
-                {"chat_id": message.from_user.id}, {"$set": {"city": "process"}}
-            )
-        elif ct["city"] == "process":
-            await bot.send_message(
-                chat_id=message.from_user.id,
-                text="<i>Введите название города, уведомления о котором хотите получать:</i>",
-                parse_mode="html",
-            )
-        else:
-            await bot.send_message(
-                chat_id=message.from_user.id,
-                text="<i>Уведомление уже включено.</i>",
-                reply_markup=kb1,
-            )
+    user_id = message.from_user.id
+    if await store.begin(user_id):
+        text = "Введите название города для ежедневных уведомлений:"
+    elif await store.get(user_id):
+        text = "Уведомление уже включено."
+    else:
+        return await start_command(message)
+    await bot.send_message(user_id, text, reply_markup=kb1)
 
 
 async def unsubscribe(message: types.Message):
-    ct = coll.find_one({"chat_id": message.from_user.id}) or {}
-    notifications = ct.get("city", "")
-    if notifications != "" and notifications != "process":
-        scheduler.remove_job(f"{ct['schedule']}")
-        coll.update_one({"chat_id": message.from_user.id}, {"$set": {"city": ""}})
-        coll.update_one({"chat_id": message.from_user.id}, {"$set": {"schedule": ""}})
-        await bot.send_message(
-            chat_id=message.from_user.id,
-            text="<i>Уведомление о погоде отключено.</i>",
-            reply_markup=kb,
-            parse_mode="html",
-        )
-    else:
-        await bot.send_message(
-            chat_id=message.from_user.id,
-            text="<i>Включите уведомление.</i>",
-            reply_markup=kb,
-            parse_mode="html",
-        )
+    user_id = message.from_user.id
+    await store.disable(user_id)
+    await bot.send_message(user_id, "Уведомление о погоде отключено.", reply_markup=kb)
 
 
 async def buy(message: types.Message):
@@ -175,101 +146,57 @@ async def buy(message: types.Message):
 
 async def one_day(message: types.CallbackQuery):
     await bot.delete_message(message.from_user.id, message.message.message_id)
-    coll.update_one({"chat_id": message.from_user.id}, {"$set": {"number": 1}})
+    await store.update({"chat_id": message.from_user.id}, {"$set": {"number": 1}})
     await bot.send_message(
         chat_id=message.from_user.id,
         text="<i>Введите название города, о котором хотите узнать прогноз погоды:</i>",
         parse_mode="html",
     )
-    coll.update_one({"chat_id": message.from_user.id}, {"$set": {"forecast": True}})
+    await store.update({"chat_id": message.from_user.id}, {"$set": {"forecast": True}})
 
 
 async def two_days(message: types.CallbackQuery):
     await bot.delete_message(message.from_user.id, message.message.message_id)
-    coll.update_one({"chat_id": message.from_user.id}, {"$set": {"number": 2}})
+    await store.update({"chat_id": message.from_user.id}, {"$set": {"number": 2}})
     await bot.send_message(
         chat_id=message.from_user.id,
         text="<i>Введите название города, о котором хотите узнать прогноз погоды:</i>",
         parse_mode="html",
     )
-    coll.update_one({"chat_id": message.from_user.id}, {"$set": {"forecast": True}})
+    await store.update({"chat_id": message.from_user.id}, {"$set": {"forecast": True}})
 
 
 async def three_days(message: types.CallbackQuery):
     await bot.delete_message(message.from_user.id, message.message.message_id)
-    coll.update_one({"chat_id": message.from_user.id}, {"$set": {"number": 3}})
+    await store.update({"chat_id": message.from_user.id}, {"$set": {"number": 3}})
     await bot.send_message(
         chat_id=message.from_user.id,
         text="<i>Введите название города, о котором хотите узнать прогноз погоды:</i>",
         parse_mode="html",
     )
-    coll.update_one({"chat_id": message.from_user.id}, {"$set": {"forecast": True}})
-
-
-async def send_daily_weather(user_id: int, city: str):
-    try:
-        report = await weather.current(city)
-    except WeatherError as exc:
-        logging.getLogger(__name__).warning(
-            "Daily weather unavailable (%s)", type(exc).__name__
-        )
-        return
-    await bot.send_message(user_id, current_text(report), parse_mode="HTML")
+    await store.update({"chat_id": message.from_user.id}, {"$set": {"forecast": True}})
 
 
 async def handle_text(message: types.Message):
     user_id = message.from_user.id
     query = {"chat_id": user_id}
-    user = coll.find_one(query)
+    user = await store.get(user_id)
     if not user:
         return await start_command(message)
     city = message.text.strip()
-    menu = kb if user["city"] in ("", "process") else kb1
+    menu = kb1 if user["city"] else kb
     try:
         if user["ct"]:
             report = await weather.current(city)
             await bot.send_message(
                 user_id, current_text(report), reply_markup=menu, parse_mode="HTML"
             )
-            coll.update_one(query, {"$set": {"ct": False}})
-        elif user["city"] == "process":
+            await store.update(query, {"$set": {"ct": False}})
+        elif user["city"] == PENDING:
+            if not city or city == PENDING:
+                raise UnknownCity()
             await weather.current(city)
-            # Another message may have completed the subscription during the request.
-            for i in range(100):
-                schedule = f"weather{i}"
-                if not coll.find_one({"schedule": schedule}):
-                    break
-            else:
-                await bot.send_message(
-                    user_id, "Сейчас нет свободных мест для уведомлений."
-                )
-                return
-            saved = coll.update_one(
-                {**query, "city": "process"},
-                {"$set": {"city": city, "schedule": schedule}},
-            )
-            if not saved.modified_count:
-                return
-            try:
-                scheduler.add_job(
-                    send_daily_weather,
-                    "cron",
-                    hour=5,
-                    id=schedule,
-                    args=(user_id, city),
-                )
-            except (ConflictingIdError, RuntimeError, ValueError):
-                # Do not advertise an active subscription if registration failed.
-                coll.update_one(
-                    {**query, "schedule": schedule, "city": city},
-                    {"$set": {"city": "process", "schedule": ""}},
-                )
-                logging.getLogger(__name__).error(
-                    "Failed to register daily weather job"
-                )
-                await bot.send_message(
-                    user_id, "Не удалось включить уведомления. Введите город ещё раз."
-                )
+            if not await store.activate(user, city):
                 return
             await bot.send_message(
                 user_id,
@@ -279,7 +206,7 @@ async def handle_text(message: types.Message):
         elif user["forecast"]:
             report = await weather.forecast(city, user["number"])
             await bot.send_message(user_id, forecast_text(report), parse_mode="HTML")
-            coll.update_one(query, {"$set": {"forecast": False}})
+            await store.update(query, {"$set": {"forecast": False}})
         else:
             await bot.send_message(
                 user_id, "Выберите нужную функцию.", reply_markup=menu
@@ -300,14 +227,14 @@ async def handle_text(message: types.Message):
 
 
 def build_dispatcher(config, client):
-    global settings, bot, coll, scheduler
+    global settings, bot, store, scheduler
     settings = config
     try:
         bot = Bot(token=config.telegram_bot_token)
     except ValidationError:
         raise SystemExit("Invalid TELEGRAM_BOT_TOKEN") from None
     dp = Dispatcher(bot)
-    coll = client.test.users
+    store = UserStore(client.test.users)
     scheduler = AsyncIOScheduler(timezone="UTC")
     dp.register_message_handler(start_command, commands=["start"])
     dp.register_message_handler(current_weather, Text(equals="Текущая погода"))

@@ -83,7 +83,7 @@ def test_start_and_current_weather(config, monkeypatch):
     db.find_one.return_value = {"city": "", "ct": False, "forecast": False}
     bot = AsyncMock()
     monkeypatch.setattr(main, "bot", bot, raising=False)
-    monkeypatch.setattr(main, "coll", db, raising=False)
+    monkeypatch.setattr(main, "store", main.UserStore(db), raising=False)
     msg = SimpleNamespace(
         from_user=SimpleNamespace(id=42, first_name="A&B"), text="Москва"
     )

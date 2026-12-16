@@ -44,7 +44,15 @@ To run the bot, copy the template with `cp -n .env.example .env` and fill in the
 | `WEATHER_API_KEY` | WeatherAPI key for current conditions and forecasts |
 | `MONGODB_URI` | Connection URI for a development MongoDB instance with access to `test.users` |
 
-Environment variables override the local file. Never commit real credentials. Run `python main.py` and send `/start` in a private chat. Stop with Ctrl+C. Daily notification jobs are still held in memory and do not survive a restart.
+Environment variables override the local file. Never commit real credentials. Run `python main.py` and send `/start` in a private chat. Stop with Ctrl+C.
+
+### Daily notifications
+
+Delivery starts at 08:00 Moscow time. Subscriptions saved from 08:00 onward start the next day. One job checks MongoDB every five minutes until 09:00 and on startup during that hour. Existing city subscriptions work without the old 100 job slots. Empty cities and pending requests are skipped.
+
+Weather lookup failures can retry within the hour. MongoDB records the daily attempt before sending. A crash after that point or an uncertain Telegram response can cost one update, but restarting won't resend it. A message already in flight cannot be recalled.
+
+Before upgrading, back up `test.users` and resolve duplicate `chat_id` values. Startup requires permission to create a sparse unique index and fails on duplicates. Stop the old worker before switching versions.
 
 When updating dependencies, regenerate the constraints with `uv pip compile --python 3.11 --universal --no-header --no-annotate requirements-dev.txt -o requirements-dev.lock` and repeat the checks in a clean environment.
 
