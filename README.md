@@ -21,6 +21,33 @@ Send `/start` to open the menu. For a quick check, tap **Текущая пого
 | 🔔 Daily update | Включить уведомление | Choose the city you want to hear about each morning. |
 | 🔕 Pause updates | Выключить уведомление | Stop the daily message. You can still check the weather on demand. |
 
+## Local setup
+
+Use **Python 3.11** for the current aiogram 2 bot. Run these commands from the repository root on macOS or Linux.
+
+```sh
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-dev.txt -c requirements-dev.lock
+python -m pip check
+python -m ruff check .
+python -m pytest -q
+```
+
+Tests use local doubles for Telegram, MongoDB and WeatherAPI. No credentials are required.
+
+To run the bot, copy the template with `cp -n .env.example .env` and fill in the three values locally.
+
+| Setting | Purpose |
+| --- | --- |
+| `TELEGRAM_BOT_TOKEN` | Token for a separate test bot with no other polling instance |
+| `WEATHER_API_KEY` | WeatherAPI key for current conditions and forecasts |
+| `MONGODB_URI` | Connection URI for a development MongoDB instance with access to `test.users` |
+
+Environment variables override the local file. Never commit real credentials. Run `python main.py` and send `/start` in a private chat. Stop with Ctrl+C. Daily notification jobs are still held in memory and do not survive a restart.
+
+When updating dependencies, regenerate the constraints with `uv pip compile --python 3.11 --universal --no-header --no-annotate requirements-dev.txt -o requirements-dev.lock` and repeat the checks in a clean environment.
+
 ## Mini App
 
 The planned Mini App will let you explore a forecast without leaving Telegram. Chat will remain the quickest way to check a city and receive notifications.
